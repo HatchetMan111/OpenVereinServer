@@ -194,18 +194,17 @@ bash harness/run.sh
 
 Getestet werden u. a.: `--help`, alle Argument-Validierungen, Storage-Auswahl inkl. Thin-Reserve-Grenzen, arch-bewusste Template-Wahl, `pct create`-Argumente, In-Container-Setup-Env (`PORT`, `PUBLIC_URL`, `SMTP_URL`, `MAIL_FROM`), Idempotenz/`--force`, belegte CT-/VM-IDs, DNS-Fallback, Fehlerkette, Health-/SPA-Verifikation, `--update` (Port-Erhalt, gestoppter CT, `--id`), `--status`, `--uninstall` und `--debug`.
 
-**Real auf Proxmox VE 9.1.1 getestet (2026-12-21, ProxSmartHome 10.120.1.11):**
+**Real über den veröffentlichten One-Liner auf Proxmox VE 9.1.1 getestet (2026-12-21, ProxSmartHome 10.120.1.11):**
 
-- Frischer Install (hochgeladene Fassung des Scripts, identisch zum Repo-Stand) → **Exit 0**; GitHub-Raw-Test über den veröffentlichten One-Liner folgt nach Anlage des Repos und wird hier ergänzt.
-- Storage-Auto-Wahl: `local-lvm` (92,4 % belegt, Thin-Reserve 25 %/5 GB verletzt) → `local` (30,7 GB frei), 8 GB Disk
-- Template `local:vztmpl/debian-13-standard_13.6-1_amd64.tar.zst` (vorhanden, amd64)
-- CT **125** `openverein` @ **`10.120.1.208:3300`**, `unprivileged: 1`, `onboot: 1`, `features: nesting=1,keyctl=1`, 2 vCPU / 2048 MB RAM / 1024 MB Swap
-- Node.js v24.24.0, PostgreSQL 18.7 (PGDG), 123 Migrationen, Extensions `unaccent`, `pg_trgm`, `btree_gist`
-- `systemctl is-active openverein` = `active`; `GET /api/v1/health` = 200 `{"ok":true}`; `GET /` = 200 (SPA); `GET /api/docs` = 200
-- **Reboot-Test** (`pct reboot 125`): Service wieder `active`, PostgreSQL `active`, HTTP 200, IP unverändert `10.120.1.208`
-- **Update-Test** (`--update`, 2×): Exit 0, `.env`-SHA256 vorher/nachher identisch (`DATA_KEY` + DB-Passwort erhalten), Service + HTTP grün, 123 Migrationen
-- `--status`: Exit 0, Service `active`, Version `v0.2.0`, Health 200
-- **UI-Mobile-Check** (Playwright/Chromium, 320/360/375/390/414/430 px, Mobile-Emulation): Einrichtungsseite, Login sowie angemeldet Dashboard, Mitglieder, Gruppen, Termine, Buchhaltung – **0 Probleme** (kein horizontales Scrollen, Inputs ≥ 16 px, `html overflow-x: clip`, `overscroll-behavior-x: none`, Touch-Ziele ≥ 40 px). Der Testverein wurde danach entfernt (DB frisch → Einrichtungsseite wieder aktiv).
+- **Frischer Install über den GitHub-Raw-One-Liner** (`raw.githubusercontent.com/HatchetMan111/OpenVereinServer/main/install/openverein.sh`, Raw HTTP 200, SHA-256 identisch zu Commit `2912693`) → **Exit 0**
+- Storage-Auto-Wahl: `local-lvm` (92 % belegt, Thin-Reserve 25 %/5 GB verletzt) → `local`, 8 GB Disk; Template `debian-13-standard_13.6-1_amd64.tar.zst` (vorhanden, amd64)
+- CT **114** `openverein` @ **`10.120.1.184:3300`**, `unprivileged: 1`, `onboot: 1`, `features: nesting=1,keyctl=1`, 2 vCPU / 2048 MB RAM / 1024 MB Swap, 8 GB Disk
+- Node.js **v24.24.0**, PostgreSQL **18.7** (PGDG), 123 Migrationen, Extensions `unaccent`, `pg_trgm`, `btree_gist`; `.env` Modus 600 `openverein:openverein`
+- `systemctl is-active openverein` = `active`; `GET /api/v1/health` = 200 `{"ok":true}`; `GET /` = 200 (SPA); `GET /api/docs` = 200; `GET /api/v1/setup` = 200
+- **Reboot-Test** (`pct reboot 114`): Service + PostgreSQL wieder `active`, Health + `/` wieder 200, IP unverändert `10.120.1.184`, `onboot: 1`
+- **Update-Test** über denselben veröffentlichten One-Liner (`--update`): **Exit 0**, `.env`-SHA256 vorher/nachher identisch (`18d129e3…` – `DATA_KEY` + DB-Passwort erhalten), Service + HTTP grün, 123 Migrationen
+- **`--status`** über den veröffentlichten One-Liner: Exit 0, Service `active`, Version `v0.2.0`, Health 200
+- **UI-Mobile-Check** (Playwright/Chromium, 320/360/375/390/414/430 px, Mobile-Emulation): Einrichtungsseite, Login sowie angemeldet Dashboard, Mitglieder, Gruppen, Termine, Buchhaltung – **0 Probleme** (kein horizontales Scrollen, Inputs ≥ 16 px, `html overflow-x: clip`, `overscroll-behavior-x: none`, Touch-Ziele ≥ 40 px). Testverein danach entfernt (DB frisch → Einrichtungsseite aktiv). CT 114 bleibt als Live-Instanz stehen.
 
 ---
 
