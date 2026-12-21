@@ -599,6 +599,8 @@ assert_fcontains "$INNER" "api/v1/health"
 assert_fcontains "$INNER" "ExecStart=/usr/bin/node src/server/index.ts"
 assert_fcontains "$INNER" "AF_NETLINK"
 assert_fcontains "$INNER" "Restart=always"
+assert_fcontains "$INNER" "openverein-mobile-fix"
+assert_fcontains "$INNER" "overflow-x:clip"
 assert_fcontains "$INNER" "Konfiguration bleibt erhalten"
 
 # ══════════════════════════ D. Explizite Optionen ═══════════════════════════

@@ -910,6 +910,14 @@ npm run build
 if [[ ! -f "${APP_CODE}/dist/web/index.html" ]]; then
   die "Frontend-Build fehlgeschlagen: ${APP_CODE}/dist/web/index.html fehlt."
 fi
+echo ">>> Mobile-Fix-Stylesheet einbetten (iOS-Zoom-Schutz, Overflow-Schutz) ..."
+# Upstream nutzt 15px-Inputs und setzt kein overflow-x:clip – Apple/Safari zoomt sonst beim
+# Fokussieren automatisch hinein und die Seite lässt sich seitlich schieben. Nur im Build-Inject.
+MOBILE_FIX='<style id="openverein-mobile-fix">html,body{overflow-x:clip;overscroll-behavior-x:none}.table-wrap,.subnav,.subnav-wrap,.sheet-tabs,.filters,.help-body pre,.help-body table{overscroll-behavior-x:contain}@media (max-width:767px),(pointer:coarse){input:not([type=checkbox]):not([type=radio]):not([type=hidden]),select,textarea{font-size:16px!important}}@media (pointer:coarse){button,a.btn,a[role="button"],[role="button"]{min-height:40px}a.btn{display:inline-flex;align-items:center;justify-content:center}}</style>'
+if ! grep -q 'openverein-mobile-fix' "${APP_CODE}/dist/web/index.html"; then
+  sed -i "s|</head>|${MOBILE_FIX}</head>|" "${APP_CODE}/dist/web/index.html"
+fi
+grep -q 'openverein-mobile-fix' "${APP_CODE}/dist/web/index.html" || die "Mobile-Fix-Stylesheet konnte nicht eingebettet werden."
 echo ">>> Produktions-Abhängigkeiten behalten (npm prune --omit=dev) ..."
 npm prune --omit=dev --no-audit --no-fund --loglevel=error >/dev/null 2>&1 || true
 echo "    Build fertig: $(find "${APP_CODE}/dist/web" -type f 2>/dev/null | wc -l | tr -d ' ') Dateien in dist/web."
@@ -1003,7 +1011,7 @@ systemctl restart "$SERVICE_NAME"
 echo ">>> Healthcheck im Container (Port ${PORT}, /api/v1/health; erste Migration kann dauern) ..."
 HEALTH_OK=""
 for _ in $(seq 1 180); do
-  if curl -fsS -o /dev/null --max-time 3 "http://127.0.0.1:${PORT}/api/v1/health"; then
+  if curl -fsS -o /dev/null --max-time 3 "http://127.0.0.1:${PORT}/api/v1/health" 2>/dev/null; then
     HEALTH_OK=1
     break
   fi

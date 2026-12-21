@@ -44,6 +44,7 @@ bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/OpenVerei
 - **Dienstbenutzer `openverein`** (Systemuser, kein Login), gehärtete systemd-Unit (`ProtectSystem=strict`, `ReadWritePaths=/var/lib/openverein`, `AF_NETLINK` erlaubt).
 - **Persistente Daten**: PostgreSQL-Cluster im Container + `/var/lib/openverein/files`. `--update` ersetzt nur Code/Frontend und lässt Daten, `.env` und `DATA_KEY` unangetastet.
 - **Automatische Migrationen**: Die App wendet beim Start alle `migrations/*.sql` an – auch nach Updates.
+- **Mobile-Fix im Build**: Nach `vite build` wird ein kleines `<style id="openverein-mobile-fix">` in `dist/web/index.html` eingebettet (Upstream nutzt 15-px-Inputs und kein `overflow-x: clip`): `html, body { overflow-x: clip; overscroll-behavior-x: none }`, innere Scroller mit `overscroll-behavior-x: contain`, Eingabefelder ≥ 16 px (iOS-Zoom-Schutz) und Touch-Ziele ≥ 40 px auf groben Zeigern. Wird bei jedem `--update` neu angewandt.
 - **Health-Pfad**: `GET /api/v1/health` → `{"ok":true}` (HTTP 200).
 
 ---
@@ -175,6 +176,7 @@ Bewusst **nativ statt Docker**: Node 24 führt die TypeScript-Quellen direkt aus
 install/openverein.sh          Host-Installer (Proxmox) + eingebettetes In-Container-Setup
 deploy/openverein.service      systemd-Unit (Referenz; wird vom Installer identisch erzeugt)
 harness/run.sh                 Mock-Harness (Fake-PVE via unshare, 49 Cases)
+harness/ui_check.py            Playwright-Mobile-Check (320–430 px, Login + Seiten)
 README.md                      Diese Anleitung
 LICENSE                        MIT (Installer); OpenVerein selbst: AGPL-3.0
 ```
@@ -192,7 +194,18 @@ bash harness/run.sh
 
 Getestet werden u. a.: `--help`, alle Argument-Validierungen, Storage-Auswahl inkl. Thin-Reserve-Grenzen, arch-bewusste Template-Wahl, `pct create`-Argumente, In-Container-Setup-Env (`PORT`, `PUBLIC_URL`, `SMTP_URL`, `MAIL_FROM`), Idempotenz/`--force`, belegte CT-/VM-IDs, DNS-Fallback, Fehlerkette, Health-/SPA-Verifikation, `--update` (Port-Erhalt, gestoppter CT, `--id`), `--status`, `--uninstall` und `--debug`.
 
-**Live-Test auf Proxmox VE:** _wird nach dem Live-Lauf auf ProxSmartHome ergänzt._
+**Real auf Proxmox VE 9.1.1 getestet (2026-12-21, ProxSmartHome 10.120.1.11):**
+
+- Frischer Install (hochgeladene Fassung des Scripts, identisch zum Repo-Stand) → **Exit 0**; GitHub-Raw-Test über den veröffentlichten One-Liner folgt nach Anlage des Repos und wird hier ergänzt.
+- Storage-Auto-Wahl: `local-lvm` (92,4 % belegt, Thin-Reserve 25 %/5 GB verletzt) → `local` (30,7 GB frei), 8 GB Disk
+- Template `local:vztmpl/debian-13-standard_13.6-1_amd64.tar.zst` (vorhanden, amd64)
+- CT **125** `openverein` @ **`10.120.1.208:3300`**, `unprivileged: 1`, `onboot: 1`, `features: nesting=1,keyctl=1`, 2 vCPU / 2048 MB RAM / 1024 MB Swap
+- Node.js v24.24.0, PostgreSQL 18.7 (PGDG), 123 Migrationen, Extensions `unaccent`, `pg_trgm`, `btree_gist`
+- `systemctl is-active openverein` = `active`; `GET /api/v1/health` = 200 `{"ok":true}`; `GET /` = 200 (SPA); `GET /api/docs` = 200
+- **Reboot-Test** (`pct reboot 125`): Service wieder `active`, PostgreSQL `active`, HTTP 200, IP unverändert `10.120.1.208`
+- **Update-Test** (`--update`, 2×): Exit 0, `.env`-SHA256 vorher/nachher identisch (`DATA_KEY` + DB-Passwort erhalten), Service + HTTP grün, 123 Migrationen
+- `--status`: Exit 0, Service `active`, Version `v0.2.0`, Health 200
+- **UI-Mobile-Check** (Playwright/Chromium, 320/360/375/390/414/430 px, Mobile-Emulation): Einrichtungsseite, Login sowie angemeldet Dashboard, Mitglieder, Gruppen, Termine, Buchhaltung – **0 Probleme** (kein horizontales Scrollen, Inputs ≥ 16 px, `html overflow-x: clip`, `overscroll-behavior-x: none`, Touch-Ziele ≥ 40 px). Der Testverein wurde danach entfernt (DB frisch → Einrichtungsseite wieder aktiv).
 
 ---
 
