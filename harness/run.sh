@@ -46,7 +46,8 @@ link_real() {
   for b in "$@"; do ln -sf "$(realbin "$b")" "$dest/$b"; done
 }
 link_real "$HOSTBIN" bash sh env awk sed grep cut head tail tr od mktemp tee openssl \
-  seq cat mv cp rm mkdir chmod dirname basename sort uniq readlink date printf ls touch stat wc install
+  seq cat mv cp rm mkdir chmod dirname basename sort uniq readlink date printf ls touch stat wc install \
+  base64 find
 
 # ── Mock-Binaries ───────────────────────────────────────────────────────────
 cat > "$WORK_DIR/mock-sleep" <<'MOCK'
@@ -96,12 +97,19 @@ case "$cmd" in
     ;;
   create)
     id="${1:-}"; shift || true
-    hostname="openverein"; rootfs=""
+    hostname="openverein"; rootfs=""; cores=2; memory=2048; swap=1024
+    unpriv=0; features=""; desc=""
     args=("$@")
     for ((i = 0; i < ${#args[@]}; i++)); do
       case "${args[$i]}" in
         --hostname) hostname="${args[$((i + 1))]:-}" ;;
         --rootfs)   rootfs="${args[$((i + 1))]:-}" ;;
+        --cores)    cores="${args[$((i + 1))]:-}" ;;
+        --memory)   memory="${args[$((i + 1))]:-}" ;;
+        --swap)     swap="${args[$((i + 1))]:-}" ;;
+        --unprivileged) unpriv="${args[$((i + 1))]:-}" ;;
+        --features) features="${args[$((i + 1))]:-}" ;;
+        --description) desc="${args[$((i + 1))]:-}" ;;
       esac
     done
     if [[ -f "$STATE/create_fail" ]]; then echo "mock: pct create absichtlich fehlgeschlagen" >&2; exit 1; fi
@@ -109,6 +117,39 @@ case "$cmd" in
     echo "10.120.5.$((id % 250 + 1))" > "$STATE/$id.ip"
     echo "$id running - $hostname" >> "$STATE/list.txt"
     printf '%s\n' "$rootfs" > "$STATE/$id.rootfs"
+    # PVE-9-Verhalten nachbilden: --onboot aus `pct create` wird ignoriert (onboot: 0).
+    {
+      echo "hostname: $hostname"
+      echo "cores: $cores"
+      echo "memory: $memory"
+      echo "swap: $swap"
+      echo "rootfs: ${rootfs%%:*}:vm-${id}-disk-0,size=${rootfs##*:}G"
+      echo "onboot: 0"
+      echo "unprivileged: $unpriv"
+      echo "features: $features"
+      echo "description: $desc"
+      echo "net0: name=eth0"
+    } > "$STATE/$id.config"
+    ;;
+  set)
+    id="${1:-}"; shift || true
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --onboot)
+          if [[ -f "$STATE/onboot_ignore" ]]; then
+            shift 2
+            continue
+          fi
+          if [[ -f "$STATE/$id.config" ]]; then
+            sed -i "s/^onboot:.*/onboot: ${2:-}/" "$STATE/$id.config"
+          else
+            printf '%s\n' "${2:-}" > "$STATE/$id.onboot"
+          fi
+          shift 2
+          ;;
+        *) shift ;;
+      esac
+    done
     ;;
   start)
     id="${1:-}"
@@ -126,7 +167,8 @@ case "$cmd" in
     sed -i "/^$id /d" "$STATE/list.txt" 2>/dev/null || true
     rm -f "$STATE/$id.status" "$STATE/$id.ip" "$STATE/$id.service-active" \
           "$STATE/$id.env" "$STATE/$id.version" "$STATE/$id.rootfs" \
-          "$STATE/$id.static" "$STATE/$id.inner-env"
+          "$STATE/$id.static" "$STATE/$id.inner-env" "$STATE/$id.config" \
+          "$STATE/$id.rootpw" "$STATE/$id.onboot"
     ;;
   push)
     src="${2:-}"; dst="${3:-}"
@@ -135,7 +177,12 @@ case "$cmd" in
     ;;
   config)
     id="${1:-}"
-    echo "rootfs: $(cat "$STATE/$id.rootfs" 2>/dev/null || echo 'local-lvm:8')"
+    if [[ -f "$STATE/$id.config" ]]; then
+      cat "$STATE/$id.config"
+    else
+      echo "rootfs: $(cat "$STATE/$id.rootfs" 2>/dev/null || echo 'local-lvm:8')"
+      [[ -f "$STATE/$id.onboot" ]] && echo "onboot: $(cat "$STATE/$id.onboot")"
+    fi
     ;;
   exec)
     id="${1:-}"; shift || true
@@ -165,6 +212,7 @@ case "$cmd" in
             echo "HOST_DNS=${HOST_DNS:-}"
             echo "SOURCE_TARBALL_URL=${SOURCE_TARBALL_URL:-}"
             echo "PUBLIC_URL=${PUBLIC_URL:-}"
+            echo "PUBLIC_URL_EXPLICIT=${PUBLIC_URL_EXPLICIT:-}"
             echo "SMTP_URL=${SMTP_URL:-}"
             echo "MAIL_FROM=${MAIL_FROM:-}"
             echo "TZ_NAME=${TZ_NAME:-}"
@@ -208,6 +256,11 @@ case "$cmd" in
         fi
         echo "mock sh"
         ;;
+      chpasswd)
+        pw="$(cat 2>/dev/null || true)"
+        printf '%s\n' "${pw#root:}" > "$STATE/$id.rootpw"
+        exit 0
+        ;;
       systemctl)
         sub="${1:-}"
         if [[ "$sub" == "is-active" ]]; then
@@ -230,9 +283,24 @@ case "$cmd" in
         exit 0
         ;;
       curl)
+        if [[ "$*" == *"%{http_code} %{content_type}"* ]]; then
+          if [[ -f "$STATE/health_fail" ]]; then
+            echo "000 "
+          elif [[ "$*" == *"/assets/"* ]]; then
+            echo "200 text/javascript; charset=utf-8"
+          elif [[ "${*: -1}" =~ ^http://127\.0\.0\.1:[0-9]+/$ ]]; then
+            echo "200 text/html; charset=utf-8"
+          else
+            echo "200 application/octet-stream"
+          fi
+          exit 0
+        fi
         if [[ "$*" == *"%{http_code}"* ]]; then
           if [[ -f "$STATE/health_fail" ]]; then echo "000"; else echo "200"; fi
           exit 0
+        fi
+        if [[ "${*: -1}" =~ ^http://127\.0\.0\.1:[0-9]+/$ ]]; then
+          echo '<!doctype html><html><head><title>OpenVerein</title></head><body><div id="root"></div><script type="module" src="/assets/index-test.js"></script></body></html>'
         fi
         exit 0
         ;;
@@ -338,9 +406,22 @@ cat > "$WORK_DIR/mock-curl" <<'MOCK'
 set -u
 STATE="${MOCK_STATE_DIR:?}"
 printf 'curl %s\n' "$*" >> "$STATE/calls.log"
+if [[ "$*" == *"%{http_code} %{content_type}"* ]]; then
+  if [[ -f "$STATE/host_curl_fail" || -f "$STATE/health_fail" ]]; then
+    echo "000 text/plain"
+  elif [[ "$*" == *"/api/v1/health"* ]]; then
+    echo "200 application/json"
+  else
+    echo "200 text/html; charset=utf-8"
+  fi
+  exit 0
+fi
 if [[ "$*" == *"%{http_code}"* ]]; then
   if [[ -f "$STATE/host_curl_fail" || -f "$STATE/health_fail" ]]; then echo "000"; else echo "200"; fi
   exit 0
+fi
+if [[ "$*" == *"manifest.webmanifest"* && ( -f "$STATE/host_curl_fail" || -f "$STATE/health_fail" ) ]]; then
+  exit 22
 fi
 out=""; prev=""
 for a in "$@"; do
@@ -375,6 +456,7 @@ EOF
 reset_state() {
   rm -rf "$STATE"
   mkdir -p "$STATE"
+  : > "$STATE/install.log"
   : > "$STATE/list.txt"
   : > "$STATE/qm-list.txt"
   : > "$STATE/calls.log"
@@ -388,7 +470,7 @@ reset_state() {
 run() {
   OUT="$CASE_DIR/out-$RANDOM.log"
   set +e
-  "${RUN_PREFIX[@]}" "$@" >"$OUT" 2>&1 </dev/null
+  LOG_FILE="$STATE/install.log" "${RUN_PREFIX[@]}" "$@" >"$OUT" 2>&1 </dev/null
   RC=$?
   set -e
 }
@@ -552,7 +634,13 @@ assert_calls 1 "--unprivileged 1"
 assert_calls 1 "--features nesting=1,keyctl=1"
 assert_calls 1 "--onboot 1"
 assert_calls 1 "--start 1"
-assert_calls 1 "--password"
+assert_no_calls "--password"
+assert_calls 1 "pct set 125 --onboot 1"
+assert_calls 1 "pct exec 125 -- chpasswd"
+assert_file "$STATE/125.rootpw"
+assert_fcontains "$STATE/125.config" "description: openverein - OpenVerein Vereinsverwaltung"
+assert_fcontains "$STATE/125.config" "onboot: 1"
+assert_fcontains "$STATE/125.inner-env" "PUBLIC_URL_EXPLICIT=0"
 assert_no_calls "--ssh-public-keys"
 assert_calls 1 "pct push 125"
 assert_file "$STATE/pushed/setup-inner.sh"
@@ -565,19 +653,26 @@ assert_fcontains "$STATE/125.inner-env" "SOURCE_TARBALL_URL=https://codeload.git
 assert_fcontains "$STATE/125.inner-env" "TZ_NAME=Europe/Berlin"
 assert_fcontains "$STATE/125.inner-env" "NODE_MIN_MAJOR=24"
 assert_fcontains "$STATE/125.inner-env" "PG_MAJOR=18"
-assert_out "Container 125 erstellt und gestartet"
+assert_out "Container 125 erstellt und gestartet (onboot=1 verifiziert)"
+assert_out "Root-Passwort für Container 125 gesetzt"
 assert_out "Container-IP: 10.120.5.126"
 assert_out "DNS im Container funktioniert"
 assert_out "Service openverein läuft"
 assert_out "Frontend-Build vorhanden"
 assert_out "HTTP 200 auf /api/v1/health"
+assert_out "SPA + JS-Asset im Container ok"
+assert_out "PWA-Bausteine erreichbar"
 assert_out "Vom Host erreichbar: http://10.120.5.126:3300"
 assert_out "Web-UI liefert SPA aus"
+assert_out "PWA-Manifest vom Host erreichbar"
+assert_out "2 vCPU, 2048 MB RAM, 1024 MB Swap, 8G Disk (local)"
 assert_out "OpenVerein ist bereit!"
 assert_out "http://10.120.5.126:3300"
 assert_out "Nächste Schritte"
 assert_out "DATA_KEY"
-assert_out "Update:"
+assert_out "-- --status"
+assert_out "-- --update"
+assert_out "-- --uninstall"
 # Statische Checks: In-Container-Setup enthält die kritischen Schritte
 INNER="$STATE/pushed/setup-inner.sh"
 assert_fcontains "$INNER" "NODE_MIN_MAJOR:=24"
@@ -602,6 +697,25 @@ assert_fcontains "$INNER" "Restart=always"
 assert_fcontains "$INNER" "openverein-mobile-fix"
 assert_fcontains "$INNER" "overflow-x:clip"
 assert_fcontains "$INNER" "Konfiguration bleibt erhalten"
+# Neue Härtungen: PATH, apt-Lock/Verify, atomarer Build + Rollback, PWA-Injektion
+assert_fcontains "$INNER" 'export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"'
+assert_fcontains "$INNER" "DPkg::Lock::Timeout=60"
+assert_fcontains "$INNER" "apt_verify()"
+assert_fcontains "$INNER" "manifest.webmanifest"
+assert_fcontains "$INNER" "openverein-shell-"
+assert_fcontains "$INNER" 'icons/icon-192.png'
+assert_fcontains "$INNER" 'icons/icon-512.png'
+assert_fcontains "$INNER" 'icons/icon-maskable-512.png'
+assert_fcontains "$INNER" 'icons/apple-touch-icon-180.png'
+assert_fcontains "$INNER" "openverein-enhance"
+assert_fcontains "$INNER" "navigator.onLine"
+assert_fcontains "$INNER" "PUBLIC_URL_EXPLICIT"
+assert_fcontains "$INNER" "app.new"
+assert_fcontains "$INNER" "app.old"
+assert_fcontains "$INNER" "Vorheriger Stand wurde wiederhergestellt"
+assert_fcontains "$INNER" "ROLLBACK_ARMED"
+assert_fcontains "$INNER" "build_id"
+# Hinweis: Heredoc ist single-quoted, daher keine Umlaut-/ASCII-Falle im Inner beachten
 
 # ══════════════════════════ D. Explizite Optionen ═══════════════════════════
 t "D1 alle Optionen explizit"
@@ -621,15 +735,25 @@ assert_calls 1 "--swap 2048"
 assert_calls 1 "--rootfs local:12"
 assert_calls 1 "--net0 name=eth0,bridge=vmbr1,ip=192.168.10.50/24,gw=192.168.10.1"
 assert_calls 1 "--ssh-public-keys"
-assert_calls 1 "--password secretpw"
+assert_no_calls "--password secretpw"
+assert_calls 1 "pct exec 300 -- chpasswd"
 assert_out "Storage (explizit): local"
 assert_out "Root-PW:     secretpw"
+assert_out "4 vCPU, 4096 MB RAM, 2048 MB Swap, 12G Disk (local)"
+if [[ -f "$STATE/install.log" ]] && ! /bin/grep -qF "secretpw" "$STATE/install.log"; then pass "Root-PW steht NICHT in der Installer-Logdatei"; else fail "Root-PW wurde in die Logdatei geschrieben"; fi
+if [[ "$(stat -c '%a' "$STATE/install.log" 2>/dev/null)" == "600" ]]; then pass "Logdatei Modus 600"; else fail "Logdatei Modus nicht 600 ($(stat -c '%a' "$STATE/install.log" 2>/dev/null))"; fi
+assert_fcontains "$STATE/300.config" "cores: 4"
+assert_fcontains "$STATE/300.config" "memory: 4096"
+assert_fcontains "$STATE/300.config" "swap: 2048"
+assert_fcontains "$STATE/300.config" "size=12G"
+assert_fcontains "$STATE/300.inner-env" "PUBLIC_URL_EXPLICIT=1"
 assert_fcontains "$STATE/300.inner-env" "PORT=3400"
 assert_fcontains "$STATE/300.inner-env" "PUBLIC_URL=https://verein.example.org"
 assert_fcontains "$STATE/300.inner-env" "SMTP_URL=smtps://smtp.example.org:465"
 assert_fcontains "$STATE/300.inner-env" "MAIL_FROM=TSV Muster <vorstand@example.org>"
 assert_fcontains "$STATE/300.inner-env" "TZ_NAME=Europe/Vienna"
 assert_out "http://192.168.10.50:3400"
+if [[ "$(cat "$STATE/300.rootpw" 2>/dev/null)" == "secretpw" ]]; then pass "Root-PW per stdin gesetzt (chpasswd)"; else fail "Root-PW nicht per chpasswd angekommen"; fi
 
 t "D2 --sshkey per URL"
 reset_state
@@ -691,8 +815,8 @@ echo "125 running - openverein" > "$STATE/list.txt"
 run --non-interactive
 assert_nonzero
 assert_out "existiert bereits"
-assert_out "--update"
-assert_out "--force"
+assert_out "-- --update"
+assert_out "-- --force"
 assert_no_calls "pct destroy"
 assert_no_calls "pct create"
 
@@ -772,6 +896,7 @@ assert_out "Exit-Code"
 assert_out "App-Installation"
 assert_out "setup-inner.sh fehlgeschlagen"
 assert_out "Container-Diagnose"
+assert_out "Letzte 40 Zeilen"
 
 t "I2 Health-Check fehlgeschlagen → Diagnose + Abbruch"
 reset_state
@@ -805,6 +930,14 @@ seed_running_ct() {
   echo "10.120.5.$((id % 250 + 1))" > "$STATE/$id.ip"
   echo "$id running - openverein" > "$STATE/list.txt"
   echo "local:8" > "$STATE/$id.rootfs"
+  {
+    echo "hostname: openverein"
+    echo "cores: 2"
+    echo "memory: 2048"
+    echo "swap: 1024"
+    echo "rootfs: local:vm-${id}-disk-0,size=8G"
+    echo "onboot: 1"
+  } > "$STATE/$id.config"
   touch "$STATE/$id.service-active" "$STATE/$id.static"
   echo "0.2.0" > "$STATE/$id.version"
   printf 'PORT=%s\nPUBLIC_URL=http://10.120.5.%s:%s\n' "$port" "$((id % 250 + 1))" "$port" > "$STATE/$id.env"
@@ -821,6 +954,7 @@ assert_out "Update abgeschlossen"
 assert_out "Daten, Konfiguration (inkl. DATA_KEY) und Dateien blieben erhalten"
 assert_fcontains "$STATE/125.inner-env" "PORT=3456"
 assert_fcontains "$STATE/125.inner-env" "PUBLIC_URL=http://10.120.5.126:3456"
+assert_fcontains "$STATE/125.inner-env" "PUBLIC_URL_EXPLICIT=0"
 assert_out "http://10.120.5.126:3456"
 
 t "K2 --update --port überschreibt erkannten Port"
@@ -898,6 +1032,118 @@ run --non-interactive --debug
 assert_exit 0
 assert_oregex "^\+ " "$OUT"
 assert_fcontains "$STATE/125.inner-env" "DEBUG_TRACE=1"
+
+t "N1 --opt=Wert-Form und Copy-Paste-Quoten werden toleriert"
+reset_state
+run --non-interactive --port=3401 --rootfs=8 '>' '"' "'" '„' '“' '”' '`'
+assert_exit 0
+assert_calls 1 "pct create 125"
+assert_calls 1 "--onboot 1"
+assert_fcontains "$STATE/125.inner-env" "PORT=3401"
+assert_no_calls "--password"
+
+t "N2 --update mit expliziter --public-url setzt PUBLIC_URL_EXPLICIT=1"
+reset_state
+seed_running_ct 125 3456
+run --update --yes --public-url https://verein.example.org
+assert_exit 0
+assert_fcontains "$STATE/125.inner-env" "PUBLIC_URL=https://verein.example.org"
+assert_fcontains "$STATE/125.inner-env" "PUBLIC_URL_EXPLICIT=1"
+
+t "N3 Copy-Paste mit Zeilenumbruch im Passwort wird abgelehnt"
+reset_state
+run --non-interactive --password $'abc\ndef1234'
+assert_nonzero
+assert_out "darf keinen Zeilenumbruch"
+
+t "N4 Installer-Description ist strikt ASCII"
+reset_state
+run --non-interactive
+assert_exit 0
+if /bin/grep -qP '[^\x00-\x7F]' "$STATE/125.config" 2>/dev/null; then fail "Nicht-ASCII in pct-Config"; else pass "pct-Config (inkl. description) ist ASCII"; fi
+
+t "N5a Copy-Paste-One-Liner: Optionen hinter dem schließenden Anführungszeichen (\$0)"
+reset_state
+OUT="$CASE_DIR/out-$RANDOM.log"
+set +e
+if [[ "${RUN_PREFIX[0]}" == "unshare" ]]; then
+  LOG_FILE="$STATE/install.log" unshare -rm bash -c "$(cat "$INSTALLER")" --status >"$OUT" 2>&1 </dev/null
+else
+  LOG_FILE="$STATE/install.log" bash -c "$(cat "$INSTALLER")" --status >"$OUT" 2>&1 </dev/null
+fi
+RC=$?
+set -e
+assert_exit 0
+assert_out "Kein Container mit Hostname"
+
+t "N5b onboot lässt sich nicht setzen → klarer Abbruch"
+reset_state
+touch "$STATE/onboot_ignore"
+run --non-interactive
+assert_nonzero
+assert_out "onboot ist '0'"
+
+t "N5 Eingebettetes Inner-Script: bash -n (und shellcheck, falls vorhanden)"
+TMP_INNER="$CASE_DIR/setup-inner.extracted.sh"
+/bin/awk 'BEGIN{p=0} /<<.INNEREOF.$/{p=1;next} p && /^INNEREOF$/{exit} p{print}' "$INSTALLER" > "$TMP_INNER"
+if [[ -s "$TMP_INNER" ]] && bash -n "$TMP_INNER" 2>"$CASE_DIR/inner-syntax.err"; then
+  pass "Inner-Script bash -n OK ($(wc -l < "$TMP_INNER" | tr -d ' ') Zeilen)"
+else
+  fail "Inner-Script bash -n fehlgeschlagen" "$(cat "$CASE_DIR/inner-syntax.err" 2>/dev/null | head -3)"
+fi
+if command -v shellcheck >/dev/null 2>&1; then
+  if shellcheck -S warning "$TMP_INNER" 2>"$CASE_DIR/inner-sc.err"; then
+    pass "Inner-Script shellcheck sauber"
+  else
+    fail "Inner-Script shellcheck Warnungen" "$(head -5 "$CASE_DIR/inner-sc.err")"
+  fi
+fi
+
+t "N6 PWA-Injektion: Manifest, Icons, SW und HTML-Einbettung (single- & multiline)"
+INJ="$CASE_DIR/inject-part.sh"
+/bin/awk '/^ICON_192_B64=/{p=1} /^echo ">>> Pakete installieren/{exit} p{print}' "$TMP_INNER" > "$INJ"
+for mode in single multiline; do
+  WEB="$CASE_DIR/web-$mode"
+  mkdir -p "$WEB/assets"
+  if [[ "$mode" == "single" ]]; then
+    printf '<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" /><title>x</title><script type="module" src="/assets/a.js"></script></head><body><div id="root"></div></body></html>\n' > "$WEB/index.html"
+  else
+    printf '<!doctype html>\n<html>\n  <head>\n    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />\n    <title>x</title>\n  </head>\n  <body><div id="root"></div></body>\n</html>\n' > "$WEB/index.html"
+  fi
+  echo 'console.log(1)' > "$WEB/assets/a.js"
+  if PATH="$HOSTBIN:$PATH" bash -c 'set -Eeuo pipefail; source "$1"; inject_enhancements "$2" 20260101-0.2.0; inject_enhancements "$2" 20260101-0.2.0' _ "$INJ" "$WEB" >/dev/null 2>"$CASE_DIR/inj-$mode.err"; then
+    pass "Injektion ($mode) ohne Fehler"
+  else
+    fail "Injektion ($mode) fehlgeschlagen" "$(head -3 "$CASE_DIR/inj-$mode.err")"
+  fi
+  if python3 - "$WEB" <<'PY' 2>/dev/null
+import sys, pathlib, json, struct
+w = pathlib.Path(sys.argv[1]); h = (w / "index.html").read_text()
+assert h.lstrip().startswith("<!doctype")
+i = h.find('<style id="openverein-mobile-fix"'); j = h.find("</head>")
+assert 0 <= i < j, "style nicht vor </head>"
+assert h.count("openverein-mobile-fix") == 1 and h.count("openverein-enhance") == 1, "nicht idempotent"
+for needle in ['rel="manifest"', 'apple-touch-icon', 'viewport', 'manifest.webmanifest']:
+    assert needle in h, f"fehlt in HTML: {needle}"
+m = json.loads((w / "manifest.webmanifest").read_text())
+assert m["display"] == "standalone" and m["name"] and m["short_name"] and m["theme_color"] == "#12355b"
+assert len(m["icons"]) == 3 and any(ic.get("purpose") == "maskable" for ic in m["icons"])
+for ic in m["icons"] + [{"src": "/icons/apple-touch-icon-180.png", "sizes": "180x180"}]:
+    p = w / ic["src"].lstrip("/")
+    data = p.read_bytes()
+    assert data[:8] == b"\x89PNG\r\n\x1a\n"
+    wd, ht = struct.unpack(">II", data[16:24])
+    assert f"{wd}x{ht}" == ic["sizes"], (ic["src"], wd, ht)
+sw = (w / "sw.js").read_text()
+assert "openverein-shell-20260101-0.2.0" in sw and "/index.html" in sw and "/assets/a.js" in sw
+assert "req.method !== 'GET'" in sw and "'/api/'" in sw
+if "manifest" in h and h.count('rel="manifest"') != 1: raise AssertionError("Manifest-Link doppelt")
+PY
+  then pass "PWA-Dateien/HTML ($mode) valide & idempotent"; else fail "PWA-Dateien/HTML ($mode) ungültig"; fi
+done
+if command -v node >/dev/null 2>&1; then
+  if node --check "$CASE_DIR/web-multiline/sw.js" 2>"$CASE_DIR/sw-node.err"; then pass "sw.js Syntax (node --check)"; else fail "sw.js Syntaxfehler" "$(head -3 "$CASE_DIR/sw-node.err")"; fi
+fi
 
 # ══════════════════════════ O. Kombinationen / Randfälle ════════════════════
 t "O1 --update mit --port 80 ungültig"

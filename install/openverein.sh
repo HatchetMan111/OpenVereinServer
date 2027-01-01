@@ -19,13 +19,13 @@
 #    - Konfiguration: /opt/openverein/.env (600, bleibt bei --update erhalten)
 #
 #  Installation (auf dem Proxmox-Host als root):
-#    bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/OpenVereinServer/main/install/openverein.sh)"
+#    bash -c "$(wget --no-cache --no-cookies -qLO - https://raw.githubusercontent.com/HatchetMan111/OpenVereinServer/main/install/openverein.sh)"
 #
 #  Mit Optionen (direkt hinter dem schließenden Anführungszeichen):
-#    ... " --id 125 --port 3300 --memory 2048 --ip 192.168.1.50/24 --gateway 192.168.1.1
+#    ... " -- --id 123 --port 3300 --memory 2048 --ip 192.168.1.50/24 --gateway 192.168.1.1
 #
 #  Update / Status / Deinstall / Debug:
-#    ... " --update   |   ... " --status   |   ... " --uninstall   |   ... " --debug
+#    ... " -- --update   |   ... " -- --status   |   ... " -- --uninstall   |   ... " -- --debug
 # =============================================================================
 
 # shellcheck disable=SC1111  # deutsche Anführungszeichen („…“) sind Absicht
@@ -33,7 +33,7 @@ set -Eeuo pipefail
 export LC_ALL=C  # stabile Zahlen-/Sortierausgabe (awk, sort -V) unabhängig vom Host-Locale
 
 # ── Defaults / Metadaten ────────────────────────────────────────────────────
-INSTALLER_VERSION="1.0.0"
+INSTALLER_VERSION="1.1.0"
 APP_NAME="OpenVerein"
 APP_SLUG="openverein"
 SERVICE_NAME="openverein"
@@ -46,6 +46,7 @@ REPO_OWNER="HatchetMan111"
 REPO_NAME="OpenVereinServer"
 UPSTREAM_REPO="KI-Klub-Werder-e-V/openverein"
 REPO_BRANCH="main"
+RAW_URL="https://raw.githubusercontent.com/${REPO_OWNER}/${REPO_NAME}/${REPO_BRANCH}/install/openverein.sh"
 SOURCE_TARBALL_URL="${SOURCE_TARBALL_URL:-https://codeload.github.com/KI-Klub-Werder-e-V/openverein/tar.gz/refs/heads/main}"
 NODE_MIN_MAJOR=24
 PG_MAJOR=18
@@ -55,7 +56,7 @@ CT_MAIL_FROM="${MAIL_FROM:-OpenVerein <verein@example.org>}"
 CT_PUBLIC_URL="${PUBLIC_URL:-}"
 
 # shellcheck disable=SC2016  # Absicht: Literal für Ausgabe/Hinweise
-ONE_LINER="bash -c \"\$(wget -qLO - https://raw.githubusercontent.com/${REPO_OWNER}/${REPO_NAME}/${REPO_BRANCH}/install/openverein.sh)\""
+ONE_LINER="bash -c \"\$(wget --no-cache --no-cookies -qLO - ${RAW_URL})\""
 
 # Container-Defaults: Node 24 + PostgreSQL 18 + Vite-Build
 CT_ID="${CTID:-}"
@@ -89,6 +90,8 @@ CT_IP_ADDR=""
 TEMPLATE_VOLID=""
 CURRENT_STAGE="Initialisierung"
 ERROR_REPORTED="0"
+TEE_PID=""
+LOG_FILE="${LOG_FILE:-/tmp/${APP_SLUG}-install.log}"
 TMP_DIR=$(mktemp -d /tmp/openverein-install.XXXXXX)
 
 # ── Farben & Logging ────────────────────────────────────────────────────────
@@ -113,7 +116,34 @@ die() {
 }
 
 # ── Aufräumen & vollständige Fehlerkette ────────────────────────────────────
+setup_logging() {
+  : > "$LOG_FILE" 2>/dev/null || true
+  chmod 600 "$LOG_FILE" 2>/dev/null || true
+  # FD 3 = echtes Terminal (für Geheimnisse, die NICHT in die Logdatei dürfen).
+  exec 3>&1
+  # Alle Ausgaben zusätzlich in /tmp/<app>-install.log (Fehlerkette zeigt die letzten Zeilen).
+  # FIFO statt Prozess-Substitution: so kann cleanup() auf das vollständige Flush von tee warten.
+  if mkfifo "$TMP_DIR/log.fifo" 2>/dev/null; then
+    if command -v stdbuf >/dev/null 2>&1; then
+      stdbuf -oL tee -a "$LOG_FILE" >&3 < "$TMP_DIR/log.fifo" &
+    else
+      tee -a "$LOG_FILE" >&3 < "$TMP_DIR/log.fifo" &
+    fi
+    TEE_PID=$!
+    exec > "$TMP_DIR/log.fifo" 2>&1
+  else
+    # Fallback ohne FIFO: nur Logdatei (selten, z. B. wenn /tmp kein mkfifo erlaubt).
+    exec >> "$LOG_FILE" 2>&1
+  fi
+}
+
 cleanup() {
+  if [[ -n "${TEE_PID:-}" ]]; then
+    # Writer schließen, Original-Ausgabe wiederherstellen und tee zu Ende schreiben lassen.
+    exec 1>&3 2>&3 3>&-
+    wait "$TEE_PID" 2>/dev/null || true
+    TEE_PID=""
+  fi
   if [[ -n "${TMP_DIR:-}" && -d "${TMP_DIR:-}" ]]; then
     rm -rf "$TMP_DIR"
   fi
@@ -135,11 +165,18 @@ on_error() {
       if pct status "$CT_ID" &>/dev/null; then
         printf '\n--- Container-Diagnose (%s) ---\n' "$CT_ID"
         pct status "$CT_ID" 2>&1 || true
-        if pct status "$CT_ID" 2>/dev/null | grep -q running; then
+        local st=""
+        st=$(pct status "$CT_ID" 2>/dev/null || true)
+        if [[ "$st" == *running* ]]; then
           pct exec "$CT_ID" -- systemctl status "$SERVICE_NAME" --no-pager -l 2>&1 || true
-          pct exec "$CT_ID" -- journalctl -u "$SERVICE_NAME" -n 30 --no-pager 2>&1 || true
+          pct exec "$CT_ID" -- journalctl -u "$SERVICE_NAME" -n 100 --no-pager 2>&1 || true
+          pct exec "$CT_ID" -- tail -n 40 /var/log/openverein-setup.log 2>&1 || true
         fi
       fi
+    fi
+    if [[ -s "${LOG_FILE:-}" ]]; then
+      printf '\n--- Letzte 40 Zeilen (%s) ---\n' "$LOG_FILE"
+      tail -n 40 "$LOG_FILE" 2>&1 || true
     fi
     printf 'Komplette Ausgabe steht oben. Container bleibt zur Inspektion bestehen:\n'
     printf '  pct enter %s\n' "${CT_ID:-<id>}"
@@ -215,13 +252,19 @@ parse_args() {
   # ECHTES bash -c-Muster: Optionen hinter dem schließenden Anführungszeichen
   # landen als $0 beim Script – wieder einsortieren. Bei `bash -c "...script..." --
   # --force` ist $0 dagegen der Trenner "--" (die Optionen stehen schon in $@).
-  if [[ "${0:-}" == --* && "${0:-}" != "--" ]]; then
+  if [[ "${0:-}" == -* && "${0:-}" != "--" && "${0:-}" != "-" ]]; then
     set -- "$0" "$@"
   fi
 
   local -a norm=()
   local a
   for a in "$@"; do
+    a="${a//$'\r'/}"
+    a="${a#$'\xEF\xBB\xBF'}"
+    # Copy-Paste-Überschuss (stray quotes, Klammern, leere Tokens) still ignorieren.
+    case "$a" in
+      ""|'"'|"'"|">"|"“"|"”"|"„"|'`') continue ;;
+    esac
     if [[ "$a" == --*=* ]]; then
       norm+=("${a%%=*}" "${a#*=}")
     else
@@ -320,6 +363,9 @@ validate_args() {
       die "Ungültige --public-url '${CT_PUBLIC_URL}' (erwartet: http://host:port oder https://host)."
     fi
   fi
+  if [[ -n "$CT_PASSWORD" && "$CT_PASSWORD" == *$'\n'* ]]; then
+    die "Ungültiges Root-Passwort (darf keinen Zeilenumbruch enthalten)."
+  fi
 }
 
 require_root() {
@@ -394,7 +440,9 @@ wait_for_ct_ip() {
   CURRENT_STAGE="Container-Start"
   local id="$1" i ip=""
   for ((i = 1; i <= 60; i++)); do
-    if pct status "$id" 2>/dev/null | grep -q running; then
+    local st=""
+    st=$(pct status "$id" 2>/dev/null || true)
+    if [[ "$st" == *running* ]]; then
       if [[ -n "$CT_IP" ]]; then
         ip="${CT_IP%%/*}"
         break
@@ -509,7 +557,9 @@ select_storage() {
   fi
 
   if [[ -n "$CT_STORAGE" ]]; then
-    if ! awk 'NR>1 {print $1}' <<< "$listing" | grep -qx "$CT_STORAGE"; then
+    local names=""
+    names=$(awk 'NR>1 {print $1}' <<< "$listing")
+    if ! grep -qx "$CT_STORAGE" <<< "$names"; then
       die "Storage '${CT_STORAGE}' existiert nicht oder unterstützt kein rootdir (pvesm status --content rootdir)."
     fi
     ok "Storage (explizit): ${CT_STORAGE}"
@@ -659,6 +709,23 @@ ask_yes_no() {
   done
 }
 
+ask_password() { # <prompt> <zielvariable> – verdeckte Eingabe mit Wiederholung, leer = generieren
+  local prompt="$1" __var="$2" p1="" p2=""
+  while true; do
+    read -rsp "${prompt} (leer = automatisch generieren): " p1 || p1=""
+    printf '\n'
+    if [[ -z "$p1" ]]; then printf -v "$__var" '%s' ""; return 0; fi
+    if (( ${#p1} < 8 )); then
+      warn "Mindestens 8 Zeichen (oder leer für automatisch)."
+      continue
+    fi
+    read -rsp "Passwort wiederholen: " p2 || p2=""
+    printf '\n'
+    if [[ "$p1" == "$p2" ]]; then printf -v "$__var" '%s' "$p1"; return 0; fi
+    warn "Passwörter stimmen nicht überein – bitte erneut."
+  done
+}
+
 prompt_install_options() {
   if (( NON_INTERACTIVE > 0 )) || [[ "$ASSUME_YES" == "true" ]] || [[ ! -t 0 ]]; then
     return 0
@@ -690,7 +757,7 @@ prompt_install_options() {
     ask_text "Gateway" "${CT_GATEWAY:-}" CT_GATEWAY
   fi
 
-  ask_text "Root-Passwort für den Container (leer = generieren)" "" input
+  ask_password "Root-Passwort für den Container" input
   if [[ -n "$input" ]]; then CT_PASSWORD="$input"; fi
   validate_args
 }
@@ -704,7 +771,8 @@ create_container() {
     if [[ -n "$CT_GATEWAY" ]]; then ip_opt+=",gw=${CT_GATEWAY}"; fi
   fi
   net="name=eth0,bridge=${CT_BRIDGE},ip=${ip_opt}"
-  desc="${APP_NAME} (${APP_SLUG}) – Vereinsverwaltung für e.V."
+  # pct-Metadaten strikt ASCII (Umlaute/En-Dash werden in PVE 9 zu Ersatzzeichen).
+  desc="${APP_SLUG} - OpenVerein Vereinsverwaltung"
 
   local -a args=(
     "$CT_ID" "$TEMPLATE_VOLID"
@@ -718,7 +786,6 @@ create_container() {
     --features "nesting=1,keyctl=1"
     --onboot 1
     --start 1
-    --password "$CT_PASSWORD"
     --description "$desc"
   )
   if [[ -n "$SSH_KEY_FILE" ]]; then
@@ -729,7 +796,24 @@ create_container() {
   if ! pct create "${args[@]}"; then
     die "pct create ${CT_ID} fehlgeschlagen."
   fi
-  ok "Container ${CT_ID} erstellt und gestartet"
+  # PVE 9 übernimmt --onboot nicht zuverlässig → explizit setzen und verifizieren.
+  pct set "$CT_ID" --onboot 1 >/dev/null 2>&1 || true
+  local onboot_val=""
+  onboot_val=$(pct config "$CT_ID" 2>/dev/null | awk -F': ' '/^onboot:/ {print $2; exit}' || true)
+  if [[ "$onboot_val" != "1" ]]; then
+    die "Container ${CT_ID} erstellt, aber onboot ist '${onboot_val:-unbekannt}' (pct config ${CT_ID})."
+  fi
+  ok "Container ${CT_ID} erstellt und gestartet (onboot=1 verifiziert)"
+}
+
+set_ct_password() {
+  CURRENT_STAGE="Root-Passwort setzen"
+  [[ -n "$CT_PASSWORD" ]] || return 0
+  # Passwort per stdin an chpasswd – nicht über die Prozessargumente (ps).
+  if ! printf 'root:%s\n' "$CT_PASSWORD" | pct exec "$CT_ID" -- chpasswd >/dev/null 2>&1; then
+    die "Root-Passwort konnte im Container ${CT_ID} nicht gesetzt werden."
+  fi
+  ok "Root-Passwort für Container ${CT_ID} gesetzt."
 }
 
 # ── In-Container-Setup-Script (idempotent) ─────────────────────────────────
@@ -746,6 +830,7 @@ write_inner_script() {
 # =============================================================================
 set -Eeuo pipefail
 trap 'echo "✘ Setup-Fehler: exit $? in Zeile $LINENO: $BASH_COMMAND" >&2' ERR
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 export DEBIAN_FRONTEND=noninteractive
 export LC_ALL=C.UTF-8
 export LANG=C.UTF-8
@@ -763,6 +848,7 @@ die()  { err "$1"; exit 1; }
 : "${MAIL_FROM:=OpenVerein <verein@example.org>}"
 : "${NODE_MIN_MAJOR:=24}"
 : "${PG_MAJOR:=18}"
+: "${PUBLIC_URL_EXPLICIT:=0}"
 
 APP_DIR="/opt/openverein"
 APP_CODE="${APP_DIR}/app"
@@ -774,13 +860,157 @@ SERVICE_NAME="openverein"
 DB_NAME="openverein"
 DB_USER="openverein"
 
+# Eingebettete PWA-Icons (abgeleitet vom Upstream-Favicon, AGPL-3.0) – kein CDN/Download nötig.
+ICON_192_B64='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'
+ICON_512_B64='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'
+ICON_MASK_512_B64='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'
+ICON_APPLE_180_B64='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'
+
 apt_get() {
-  apt-get "$@" || apt-get -o APT::Sandbox::User=root "$@"
+  local try
+  for try in 1 2 3 4 5; do
+    if apt-get -o DPkg::Lock::Timeout=60 "$@" || apt-get -o APT::Sandbox::User=root -o DPkg::Lock::Timeout=60 "$@"; then
+      return 0
+    fi
+    echo "    apt-get fehlgeschlagen (Versuch ${try}/5) – warte 10 s (Lock oder Netz) ..."
+    sleep 10
+  done
+  return 1
+}
+
+apt_verify() {
+  local missing="" pkg
+  for pkg in "$@"; do
+    dpkg -s "$pkg" >/dev/null 2>&1 || missing="${missing}${pkg} "
+  done
+  [[ -z "$missing" ]] || die "Pakete fehlen nach der Installation: ${missing}"
+}
+
+inject_enhancements() {
+  local web_dir="$1" build_id="$2"
+  local icons_dir="${web_dir}/icons" head_file="/tmp/ov-head-extra.$$" shell_list=""
+
+  mkdir -p "$icons_dir"
+  printf '%s' "$ICON_192_B64" | base64 -d > "${icons_dir}/icon-192.png"
+  printf '%s' "$ICON_512_B64" | base64 -d > "${icons_dir}/icon-512.png"
+  printf '%s' "$ICON_MASK_512_B64" | base64 -d > "${icons_dir}/icon-maskable-512.png"
+  printf '%s' "$ICON_APPLE_180_B64" | base64 -d > "${icons_dir}/apple-touch-icon-180.png"
+
+  cat > "${web_dir}/manifest.webmanifest" <<'MANIFESTEOF'
+{
+  "name": "OpenVerein – Vereinsverwaltung",
+  "short_name": "OpenVerein",
+  "description": "Open-Source-Vereinsverwaltung für eingetragene Vereine (e.V.)",
+  "lang": "de",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#f3f4f1",
+  "theme_color": "#12355b",
+  "icons": [
+    { "src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "/icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "/icons/icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}
+MANIFESTEOF
+
+  # App-Shell-Precache: nur statische Dateien, nie API-Antworten (Online-only-App).
+  shell_list=$(cd "$web_dir" && find . -type f ! -name 'sw.js' ! -name '*.tmp' | sed 's|^\./|/|' | grep -v ' ' | sort | awk '{ gsub(/"/, "\\\""); printf "  \"%s\",\n", $0 }')
+  cat > "${web_dir}/sw.js" <<SWEOF
+// OpenVerein App-Shell (online-only): cached die Oberflaeche, nie API-Antworten.
+const CACHE = 'openverein-shell-${build_id}';
+const SHELL = [
+${shell_list}];
+self.addEventListener('install', function (event) {
+  event.waitUntil(caches.open(CACHE).then(function (cache) { return cache.addAll(SHELL); }).then(function () { return self.skipWaiting(); }));
+});
+self.addEventListener('activate', function (event) {
+  event.waitUntil(caches.keys().then(function (keys) {
+    return Promise.all(keys.filter(function (k) { return k !== CACHE && k.indexOf('openverein-shell-') === 0; }).map(function (k) { return caches.delete(k); }));
+  }).then(function () { return self.clients.claim(); }));
+});
+self.addEventListener('fetch', function (event) {
+  const req = event.request;
+  if (req.method !== 'GET') return;
+  const url = new URL(req.url);
+  if (url.origin !== self.location.origin) return;
+  if (url.pathname === '/api' || url.pathname.indexOf('/api/') === 0) return;
+  if (url.pathname.indexOf('/mcp') === 0 || url.pathname.indexOf('/oauth') === 0) return;
+  if (req.mode === 'navigate') {
+    event.respondWith(fetch(req).catch(function () { return caches.match('/index.html'); }));
+    return;
+  }
+  if (url.pathname === '/sw.js' || url.pathname === '/manifest.webmanifest') {
+    event.respondWith(fetch(req).catch(function () { return caches.match(url.pathname); }));
+    return;
+  }
+  event.respondWith(caches.match(url.pathname).then(function (hit) { return hit || fetch(req); }));
+});
+SWEOF
+
+  # Meta-Tags, Mobile-Fix-CSS, Offline-Banner + SW-Registrierung in index.html (idempotent).
+  cat > "$head_file" <<'HEADEOF'
+<meta name="description" content="OpenVerein - Open-Source-Vereinsverwaltung fuer eingetragene Vereine (e.V.)">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="apple-touch-icon" href="/icons/apple-touch-icon-180.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="OpenVerein">
+<meta name="mobile-web-app-capable" content="yes">
+<style id="openverein-mobile-fix">html,body{overflow-x:clip;overscroll-behavior-x:none}.table-wrap,.subnav,.subnav-wrap,.sheet-tabs,.filters,.help-body pre,.help-body table{overscroll-behavior-x:contain}@media (max-width:767px),(pointer:coarse){input:not([type=checkbox]):not([type=radio]):not([type=hidden]),select,textarea{font-size:16px!important}}@media (pointer:coarse){button,a.btn,a[role="button"],[role="button"]{min-height:40px}a.btn{display:inline-flex;align-items:center;justify-content:center}}#ov-offline-banner{position:fixed;left:0;right:0;bottom:0;z-index:9999;padding:10px 16px calc(10px + env(safe-area-inset-bottom));background:#8a4b08;color:#fff;font:600 14px/1.4 system-ui,sans-serif;display:flex;gap:12px;align-items:center;justify-content:center;flex-wrap:wrap;text-align:center}#ov-offline-banner button{font:inherit;min-height:40px;padding:0 14px;border:1px solid #fff;border-radius:4px;background:transparent;color:#fff;cursor:pointer}#ov-offline-banner button:focus-visible{outline:2px solid #fff;outline-offset:2px}</style>
+<script id="openverein-enhance">
+(function () {
+  function banner() {
+    if (document.getElementById("ov-offline-banner")) return;
+    var d = document.createElement("div");
+    d.id = "ov-offline-banner";
+    d.setAttribute("role", "status");
+    d.innerHTML = "<span>Keine Verbindung zum Server. OpenVerein braucht die Verbindung – Änderungen sind erst online wieder möglich.</span>";
+    var b = document.createElement("button");
+    b.type = "button";
+    b.textContent = "Erneut versuchen";
+    b.onclick = function () { location.reload(); };
+    d.appendChild(b);
+    document.body.appendChild(d);
+  }
+  function hide() { var d = document.getElementById("ov-offline-banner"); if (d) d.remove(); }
+  function sync() { if (navigator.onLine === false) banner(); else hide(); }
+  window.addEventListener("offline", banner);
+  window.addEventListener("online", hide);
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", sync); else sync();
+  if ("serviceWorker" in navigator) {
+    window.addEventListener("load", function () { navigator.serviceWorker.register("/sw.js").catch(function () {}); });
+  }
+})();
+</script>
+HEADEOF
+  if ! grep -q 'openverein-mobile-fix' "${web_dir}/index.html"; then
+    # </head> kann in Vite-Builds am Zeilenende ODER mitten in einer minifizierten Zeile stehen.
+    awk -v extrafile="$head_file" '
+      BEGIN { while ((getline line < extrafile) > 0) extra = extra line "\n" }
+      {
+        if (!done && (pos = index($0, "</head>")) > 0) {
+          printf "%s%s%s\n", substr($0, 1, pos - 1), extra, substr($0, pos)
+          done = 1
+        } else print
+      }
+      END { if (!done) exit 1 }
+    ' "${web_dir}/index.html" > "${web_dir}/index.html.tmp" && mv "${web_dir}/index.html.tmp" "${web_dir}/index.html" || die "index.html hat kein </head> – Injektion fehlgeschlagen."
+  fi
+  rm -f "$head_file"
+  grep -q 'openverein-mobile-fix' "${web_dir}/index.html" || die "Mobile-Fix/PWA konnte nicht in index.html eingebettet werden."
+  grep -q 'manifest.webmanifest' "${web_dir}/index.html" || die "Manifest-Link fehlt in index.html."
+  for f in manifest.webmanifest sw.js icons/icon-192.png icons/icon-512.png icons/icon-maskable-512.png icons/apple-touch-icon-180.png; do
+    [[ -s "${web_dir}/${f}" ]] || die "PWA-Datei fehlt nach Injektion: ${f}"
+  done
 }
 
 echo ">>> Pakete installieren (curl, ca-certificates, gnupg, openssl, tzdata, xz-utils) ..."
 apt_get update -qq
 apt_get install -y -qq --no-install-recommends curl ca-certificates gnupg openssl tzdata xz-utils >/dev/null
+apt_verify curl ca-certificates gnupg openssl tzdata xz-utils
+apt-get check >/dev/null 2>&1 || die "apt/dpkg-Zustand ist defekt (apt-get check)."
 
 echo ">>> Zeitzone setzen (${TZ_NAME}) ..."
 if command -v timedatectl >/dev/null 2>&1; then
@@ -851,6 +1081,7 @@ if [[ "$PG_INSTALLED" != "$PG_MAJOR" ]]; then
   apt_get update -qq
   # contrib-Module (z. B. unaccent) sind im PGDG-Server-Paket postgresql-18 enthalten.
   apt_get install -y -qq --no-install-recommends "postgresql-${PG_MAJOR}" >/dev/null
+  apt_verify "postgresql-${PG_MAJOR}"
 fi
 systemctl enable postgresql >/dev/null 2>&1 || true
 systemctl start postgresql
@@ -892,35 +1123,32 @@ for f in package.json package-lock.json vite.config.ts src/server/index.ts migra
   [[ -e "/tmp/openverein-src/$f" ]] || die "Unerwartete Repo-Struktur: ${f} fehlt im Tarball."
 done
 
-echo ">>> Code nach ${APP_CODE} kopieren (Dienst kurz stoppen) ..."
-systemctl stop "$SERVICE_NAME" >/dev/null 2>&1 || true
-rm -rf "$APP_CODE"
-mkdir -p "$APP_DIR"
-cp -a /tmp/openverein-src/. "$APP_CODE/"
-echo "    Quellcode kopiert (Daten in ${DATA_DIR} und ${ENV_FILE} bleiben erhalten)."
+echo ">>> Build in ${NEW_CODE} vorbereiten (laufender Dienst bleibt bis zum Swap erreichbar) ..."
+NEW_CODE="${APP_DIR}/app.new"
+OLD_CODE="${APP_DIR}/app.old"
+rm -rf "$NEW_CODE"
+mkdir -p "$NEW_CODE"
+cp -a /tmp/openverein-src/. "$NEW_CODE/"
+APP_VERSION=$(sed -n 's/^[[:space:]]*"version":[[:space:]]*"\([^"]*\)".*/\1/p' "${NEW_CODE}/package.json" | head -n1 || true)
+echo "    Quellcode kopiert (Version ${APP_VERSION:-unbekannt}; Daten in ${DATA_DIR} und ${ENV_FILE} bleiben erhalten)."
 
 echo ">>> Abhängigkeiten installieren (npm ci) ..."
-cd "$APP_CODE"
+cd "$NEW_CODE"
 if ! npm ci --no-audit --no-fund --loglevel=error; then
   echo "    npm ci fehlgeschlagen – versuche npm install ..."
   npm install --no-audit --no-fund --loglevel=error
 fi
 echo ">>> Frontend bauen (npm run build) ..."
 npm run build
-if [[ ! -f "${APP_CODE}/dist/web/index.html" ]]; then
-  die "Frontend-Build fehlgeschlagen: ${APP_CODE}/dist/web/index.html fehlt."
+if [[ ! -f "${NEW_CODE}/dist/web/index.html" ]]; then
+  die "Frontend-Build fehlgeschlagen: ${NEW_CODE}/dist/web/index.html fehlt (alter Stand bleibt aktiv)."
 fi
-echo ">>> Mobile-Fix-Stylesheet einbetten (iOS-Zoom-Schutz, Overflow-Schutz) ..."
-# Upstream nutzt 15px-Inputs und setzt kein overflow-x:clip – Apple/Safari zoomt sonst beim
-# Fokussieren automatisch hinein und die Seite lässt sich seitlich schieben. Nur im Build-Inject.
-MOBILE_FIX='<style id="openverein-mobile-fix">html,body{overflow-x:clip;overscroll-behavior-x:none}.table-wrap,.subnav,.subnav-wrap,.sheet-tabs,.filters,.help-body pre,.help-body table{overscroll-behavior-x:contain}@media (max-width:767px),(pointer:coarse){input:not([type=checkbox]):not([type=radio]):not([type=hidden]),select,textarea{font-size:16px!important}}@media (pointer:coarse){button,a.btn,a[role="button"],[role="button"]{min-height:40px}a.btn{display:inline-flex;align-items:center;justify-content:center}}</style>'
-if ! grep -q 'openverein-mobile-fix' "${APP_CODE}/dist/web/index.html"; then
-  sed -i "s|</head>|${MOBILE_FIX}</head>|" "${APP_CODE}/dist/web/index.html"
-fi
-grep -q 'openverein-mobile-fix' "${APP_CODE}/dist/web/index.html" || die "Mobile-Fix-Stylesheet konnte nicht eingebettet werden."
+echo ">>> Mobile-Fix, PWA-Assets (Manifest, Icons, Service Worker) und Offline-Banner einbetten ..."
+BUILD_ID="$(date -u +%Y%m%d%H%M%S)-${APP_VERSION:-0.0.0}"
+inject_enhancements "${NEW_CODE}/dist/web" "$BUILD_ID"
 echo ">>> Produktions-Abhängigkeiten behalten (npm prune --omit=dev) ..."
 npm prune --omit=dev --no-audit --no-fund --loglevel=error >/dev/null 2>&1 || true
-echo "    Build fertig: $(find "${APP_CODE}/dist/web" -type f 2>/dev/null | wc -l | tr -d ' ') Dateien in dist/web."
+echo "    Build fertig: $(find "${NEW_CODE}/dist/web" -type f 2>/dev/null | wc -l | tr -d ' ') Dateien in dist/web."
 
 echo ">>> Dienstbenutzer, Datenverzeichnis, Konfiguration ..."
 if ! id -u "$APP_USER" &>/dev/null; then
@@ -929,7 +1157,6 @@ fi
 mkdir -p "$DATA_DIR" "$FILES_DIR"
 if [[ ! -f "$ENV_FILE" ]]; then
   DATA_KEY="$(openssl rand -base64 32)"
-  umask 077
   cat > "$ENV_FILE" <<ENVEOF
 # OpenVerein-Konfiguration – erzeugt vom Proxmox-Installer am $(date -u +%F)
 # DATA_KEY NIEMALS verlieren (verschlüsselt Bankdaten/IBANs) und getrennt von Backups aufbewahren.
@@ -950,18 +1177,37 @@ MAIL_PER_MINUTE_MAX=60
 DEMO_MODE=false
 MULTI_TENANT=false
 ENVEOF
-  umask 022
+  chmod 600 "$ENV_FILE"
   echo "    Konfiguration neu geschrieben: ${ENV_FILE}"
 else
   # Update/Re-Run: bestehende .env (DATA_KEY, DB-Passwort, eigene Einstellungen) bleibt erhalten.
   grep -q '^DATA_KEY=.' "$ENV_FILE" || die "Bestehende ${ENV_FILE} hat keinen DATA_KEY – bitte prüfen."
+  OLD_PUBLIC_URL=$(sed -n 's/^PUBLIC_URL=//p' "$ENV_FILE" | head -n1 || true)
+  if [[ "$OLD_PUBLIC_URL" != "$PUBLIC_URL" ]]; then
+    # Automatisch aus der CT-IP erzeugte PUBLIC_URL bei IP-Wechsel nachziehen; eigene Domain nur auf --public-url.
+    if [[ "$PUBLIC_URL_EXPLICIT" == "1" ]] || [[ "$OLD_PUBLIC_URL" =~ ^http://[0-9]{1,3}(\.[0-9]{1,3}){3}:[0-9]+$ ]]; then
+      PUBLIC_URL="$PUBLIC_URL" awk '
+        BEGIN { done=0; url=ENVIRON["PUBLIC_URL"] }
+        /^PUBLIC_URL=/ { print "PUBLIC_URL=" url; done=1; next }
+        { print }
+        END { if (!done) print "PUBLIC_URL=" url }
+      ' "$ENV_FILE" > "${ENV_FILE}.tmp"
+      mv "${ENV_FILE}.tmp" "$ENV_FILE"
+      echo "    PUBLIC_URL aktualisiert: ${PUBLIC_URL}"
+    fi
+  fi
   echo "    Konfiguration bleibt erhalten: ${ENV_FILE}"
 fi
 
-APP_VERSION=$(sed -n 's/^[[:space:]]*"version":[[:space:]]*"\([^"]*\)".*/\1/p' "${APP_CODE}/package.json" | head -n1 || true)
-echo "${APP_VERSION:-unbekannt}" > "${APP_DIR}/.version"
+echo ">>> Dienst kurz stoppen und neuen Stand aktivieren ..."
+systemctl stop "$SERVICE_NAME" >/dev/null 2>&1 || true
+rm -rf "$OLD_CODE"
+if [[ -d "$APP_CODE" ]]; then mv "$APP_CODE" "$OLD_CODE"; fi
+mv "$NEW_CODE" "$APP_CODE"
+ROLLBACK_ARMED=""
+if [[ -f "${OLD_CODE}/dist/web/index.html" ]]; then ROLLBACK_ARMED="1"; fi
 
-chown -R root:root "$APP_DIR"
+chown -R root:root "$APP_CODE"
 chown "${APP_USER}:${APP_USER}" "$ENV_FILE"
 chmod 600 "$ENV_FILE"
 chown -R "${APP_USER}:${APP_USER}" "$DATA_DIR"
@@ -1020,8 +1266,18 @@ done
 if [[ -z "$HEALTH_OK" ]]; then
   echo "--- journalctl -u ${SERVICE_NAME} (letzte 40 Zeilen) ---" >&2
   journalctl -u "$SERVICE_NAME" -n 40 --no-pager >&2 || true
+  if [[ "${ROLLBACK_ARMED:-}" == "1" && -d "$OLD_CODE" ]]; then
+    echo ">>> Healthcheck fehlgeschlagen – vorheriger Stand wird wiederhergestellt ..." >&2
+    rm -rf "$APP_CODE"
+    mv "$OLD_CODE" "$APP_CODE"
+    systemctl restart "$SERVICE_NAME" >/dev/null 2>&1 || true
+    die "openverein antwortet nach Update nicht auf Port ${PORT}. Vorheriger Stand wurde wiederhergestellt."
+  fi
   die "openverein antwortet nach Start nicht auf Port ${PORT}. Debug: pct exec <id> -- journalctl -u ${SERVICE_NAME} -e"
 fi
+rm -rf "$OLD_CODE"
+echo "${APP_VERSION:-unbekannt}" > "${APP_DIR}/.version"
+chown root:root "${APP_DIR}/.version"
 echo ">>> Healthcheck OK (HTTP 200 auf /api/v1/health). Version ${APP_VERSION:-unbekannt}."
 
 rm -rf /tmp/openverein-src /tmp/openverein.tar.gz /tmp/nodesource-setup.sh /tmp/node.tar.xz
@@ -1031,13 +1287,14 @@ INNEREOF
 
 run_inner_setup() {
   CURRENT_STAGE="App-Installation"
-  local ct_id="$1" host_dns="" public_url=""
+  local ct_id="$1" host_dns="" public_url="" explicit="0"
   header "⚙️  Installiere OpenVerein im Container ${ct_id}"
   host_dns=$(grep -h '^nameserver' /etc/resolv.conf 2>/dev/null \
              | awk '{print $2}' | grep -v '^127\.' | head -n1 || true)
   if [[ -z "$host_dns" ]]; then host_dns="1.1.1.1"; fi
   if [[ -n "$CT_PUBLIC_URL" ]]; then
     public_url="${CT_PUBLIC_URL%/}"
+    explicit="1"
   else
     public_url="http://${CT_IP_ADDR}:${APP_PORT}"
   fi
@@ -1045,11 +1302,13 @@ run_inner_setup() {
   pct push "$ct_id" "$TMP_DIR/setup-inner.sh" /root/setup-inner.sh
   # Variablen via env in den Container (kein Expansion-Heredoc → keine Escaping-Gruben).
   # set -o pipefail: ein Crash im Inner-Script darf nicht durch `tee` maskiert werden.
+  # stdin </dev/null: pct exec ohne TTY darf nie auf Eingaben warten.
   pct exec "$ct_id" -- env PORT="$APP_PORT" HOST_DNS="$host_dns" \
       SOURCE_TARBALL_URL="$SOURCE_TARBALL_URL" PUBLIC_URL="$public_url" \
-      SMTP_URL="$CT_SMTP_URL" MAIL_FROM="$CT_MAIL_FROM" TZ_NAME="$TZ_NAME" \
-      NODE_MIN_MAJOR="$NODE_MIN_MAJOR" PG_MAJOR="$PG_MAJOR" DEBUG_TRACE="$DEBUG_TRACE" \
-      bash -c 'set -o pipefail; bash /root/setup-inner.sh 2>&1 | tee /var/log/openverein-setup.log'
+      PUBLIC_URL_EXPLICIT="$explicit" SMTP_URL="$CT_SMTP_URL" MAIL_FROM="$CT_MAIL_FROM" \
+      TZ_NAME="$TZ_NAME" NODE_MIN_MAJOR="$NODE_MIN_MAJOR" PG_MAJOR="$PG_MAJOR" \
+      DEBUG_TRACE="$DEBUG_TRACE" \
+      bash -c 'set -o pipefail; bash /root/setup-inner.sh 2>&1 | tee /var/log/openverein-setup.log' < /dev/null
 }
 
 get_installed_version() {
@@ -1062,7 +1321,8 @@ get_installed_version() {
 # ── Verifikation ───────────────────────────────────────────────────────────
 verify_installation() {
   CURRENT_STAGE="Verifikation"
-  local ct_id="$1" tries=0 code="" ct_ip="" host_code="" root_code="" diag=""
+  local ct_id="$1" tries=0 code="" ct_ip="" host_code="" diag=""
+  local html="" asset="" asset_info="" asset_code="" asset_ct="" pwa_path="" root_info="" root_code="" root_ct=""
 
   header "✅ Verifikation"
 
@@ -1073,7 +1333,7 @@ verify_installation() {
     fi
     tries=$((tries + 1))
     if (( tries >= 120 )); then
-      diag=$(pct exec "$ct_id" -- sh -c "journalctl -u ${SERVICE_NAME} -n 30 --no-pager 2>/dev/null || true" 2>/dev/null || true)
+      diag=$(pct exec "$ct_id" -- sh -c "journalctl -u ${SERVICE_NAME} -n 100 --no-pager 2>/dev/null || true" 2>/dev/null || true)
       die "Service ${SERVICE_NAME} läuft nicht.
 ${diag}
   Debug: pct exec ${ct_id} -- journalctl -u ${SERVICE_NAME} -e"
@@ -1102,7 +1362,7 @@ ${diag}
           echo '--- Listener auf Port ${APP_PORT} (ss -tlnp) ---'
           ss -tlnp 2>/dev/null | grep -E '[:.]${APP_PORT}' || echo '  (KEIN Listener auf Port ${APP_PORT})'
           echo '--- journalctl -u ${SERVICE_NAME} (letzte Zeilen) ---'
-          journalctl -u ${SERVICE_NAME} --no-pager 2>/dev/null | tail -n 12 || true" 2>/dev/null || true)
+          journalctl -u ${SERVICE_NAME} --no-pager 2>/dev/null | tail -n 20 || true" 2>/dev/null || true)
       die "Web-UI/API antwortet nicht (letzter HTTP-Code: ${code:-unbekannt}) auf Port ${APP_PORT}.
 
 ${diag}
@@ -1110,6 +1370,31 @@ ${diag}
     fi
     sleep 1
   done
+
+  # SPA-HTML, JS-Asset und PWA-Bausteine im Container strikt prüfen (Content-Type + 200).
+  html=$(pct exec "$ct_id" -- curl -fsS --max-time 5 "http://127.0.0.1:${APP_PORT}/" 2>/dev/null || true)
+  if [[ "$html" != *'id="root"'* ]]; then
+    die "SPA-HTML unvollständig (kein <div id=\"root\">) – Static-Auslieferung prüfen."
+  fi
+  asset=$(sed -n 's/.*src="\(\/assets\/[^"]*\.js\)".*/\1/p' <<< "$html" | head -n1 || true)
+  if [[ -z "$asset" ]]; then
+    die "Kein JS-Asset in index.html gefunden – Build unvollständig."
+  fi
+  asset_info=$(pct exec "$ct_id" -- curl -s -o /dev/null -w '%{http_code} %{content_type}' --max-time 5 \
+      "http://127.0.0.1:${APP_PORT}${asset}" 2>/dev/null || true)
+  asset_code="${asset_info%% *}"
+  asset_ct="${asset_info#* }"
+  if [[ "$asset_code" == "200" && "$asset_ct" == *javascript* ]]; then
+    ok "SPA + JS-Asset im Container ok (${asset}, HTTP 200, ${asset_ct})"
+  else
+    die "JS-Asset ${asset} nicht korrekt ausgeliefert (HTTP ${asset_code:-000}, Content-Type ${asset_ct:-?})."
+  fi
+  for pwa_path in /manifest.webmanifest /sw.js /icons/icon-192.png /icons/icon-512.png /icons/icon-maskable-512.png /icons/apple-touch-icon-180.png; do
+    if ! pct exec "$ct_id" -- curl -fsS -o /dev/null --max-time 5 "http://127.0.0.1:${APP_PORT}${pwa_path}" 2>/dev/null; then
+      die "PWA-Datei ${pwa_path} wird im Container nicht ausgeliefert (HTTP-Fehler)."
+    fi
+  done
+  ok "PWA-Bausteine erreichbar (manifest.webmanifest, sw.js, 4 Icons)"
 
   ct_ip=$(get_ct_ip "$ct_id")
   if [[ -n "$ct_ip" ]]; then
@@ -1121,12 +1406,19 @@ ${diag}
       warn "Im Container OK, aber vom Proxmox-Host nicht erreichbar (HTTP ${host_code:-000} über http://${ct_ip}:${APP_PORT})."
       info "Prüfe CT-Firewall/Bridge: pct config ${ct_id} | grep -E 'net0|firewall'"
     fi
-    root_code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 \
+    root_info=$(curl -s -o /dev/null -w '%{http_code} %{content_type}' --max-time 5 \
                 "http://${ct_ip}:${APP_PORT}/" || true)
-    if [[ "$root_code" == "200" ]]; then
-      ok "Web-UI liefert SPA aus (GET / = HTTP 200)"
+    root_code="${root_info%% *}"
+    root_ct="${root_info#* }"
+    if [[ "$root_code" == "200" && "$root_ct" == text/html* ]]; then
+      ok "Web-UI liefert SPA aus (GET / = HTTP 200, ${root_ct})"
     else
-      warn "Web-UI / lieferte HTTP ${root_code:-000} (erwartet 200)."
+      warn "Web-UI / lieferte HTTP ${root_code:-000} (Content-Type ${root_ct:-?}; erwartet 200 text/html)."
+    fi
+    if curl -fsS -o /dev/null --max-time 5 "http://${ct_ip}:${APP_PORT}/manifest.webmanifest"; then
+      ok "PWA-Manifest vom Host erreichbar (/manifest.webmanifest)"
+    else
+      warn "PWA-Manifest vom Host nicht erreichbar (/manifest.webmanifest)."
     fi
   fi
 }
@@ -1135,14 +1427,26 @@ ${diag}
 print_summary() {
   header "🤝  OpenVerein ist bereit!"
 
-  local ct_ip="" installed_version="" storage_info=""
+  local ct_ip="" installed_version="" storage_info="" cfg=""
+  local cfg_cores="" cfg_mem="" cfg_swap="" rootfs_val="" cfg_disk=""
+  local real_cores="" real_mem="" real_swap="" real_disk=""
   ct_ip=$(get_ct_ip "$CT_ID")
   if [[ -z "$ct_ip" ]]; then ct_ip="<IP-ADRESSE>"; fi
   installed_version=$(get_installed_version "$CT_ID" || true)
   if [[ -z "$installed_version" ]]; then installed_version="unbekannt"; fi
-  storage_info=$(pct config "$CT_ID" 2>/dev/null \
-    | awk -F': ' '/^rootfs/ {split($2, a, ":"); print a[1]; exit}' || true)
-  if [[ -z "$storage_info" ]]; then storage_info="$CT_STORAGE"; fi
+  # Echte Werte aus pct config lesen (nicht nur die Eingabevariablen).
+  cfg=$(pct config "$CT_ID" 2>/dev/null || true)
+  cfg_cores=$(awk -F': ' '/^cores:/ {print $2; exit}' <<< "$cfg" || true)
+  cfg_mem=$(awk -F': ' '/^memory:/ {print $2; exit}' <<< "$cfg" || true)
+  cfg_swap=$(awk -F': ' '/^swap:/ {print $2; exit}' <<< "$cfg" || true)
+  rootfs_val=$(awk -F': ' '/^rootfs:/ {print $2; exit}' <<< "$cfg" || true)
+  storage_info="${rootfs_val%%:*}"
+  if [[ -z "$storage_info" || "$storage_info" == "$rootfs_val" ]]; then storage_info="$CT_STORAGE"; fi
+  if [[ "$rootfs_val" =~ size=([0-9]+[GM]) ]]; then cfg_disk="${BASH_REMATCH[1]}"; fi
+  real_cores="${cfg_cores:-$CT_CORES}"
+  real_mem="${cfg_mem:-$CT_MEMORY}"
+  real_swap="${cfg_swap:-$CT_SWAP}"
+  real_disk="${cfg_disk:-${CT_ROOTFS}G}"
 
   echo ""
   echo -e "  ${GN}${BOLD}════════════════════════════════════════════════════════════${CL}"
@@ -1151,10 +1455,15 @@ print_summary() {
   echo -e "  ${GN}  📚 API-Doku:    http://${ct_ip}:${APP_PORT}/api/docs${CL}"
   echo -e "  ${GN}  🐚 Terminal:    pct enter ${CT_ID}${CL}"
   if [[ -n "$CT_PASSWORD" ]]; then
-    echo -e "  ${GN}  🔑 Root-PW:     ${CT_PASSWORD}${CL}"
+    # Passwort einmal auf dem echten Terminal (FD 3) ausgeben – nicht in die Logdatei (tee).
+    if { true >&3; } 2>/dev/null; then
+      printf '  %s  🔑 Root-PW:     %s%s\n' "$GN" "$CT_PASSWORD" "$CL" >&3
+    else
+      printf '  %s  🔑 Root-PW:     %s%s\n' "$GN" "$CT_PASSWORD" "$CL"
+    fi
   fi
   echo -e "  ${GN}  📦 OpenVerein:  v${installed_version} (${UPSTREAM_REPO}, AGPL-3.0)${CL}"
-  echo -e "  ${GN}  📊 Ressourcen:  ${CT_CORES} vCPU, ${CT_MEMORY} MB RAM, ${CT_ROOTFS} GB Disk (${storage_info})${CL}"
+  echo -e "  ${GN}  📊 Ressourcen:  ${real_cores} vCPU, ${real_mem} MB RAM, ${real_swap} MB Swap, ${real_disk} Disk (${storage_info})${CL}"
   echo -e "  ${GN}  📁 App:         ${INSTALL_DIR}/app${CL}"
   echo -e "  ${GN}  💾 Daten:       PostgreSQL + ${DATA_DIR}/files (bleiben bei --update)${CL}"
   echo -e "  ${GN}  ⚙️  Konfig:      ${INSTALL_DIR}/.env (600, enthält DATA_KEY)${CL}"
@@ -1168,11 +1477,13 @@ print_summary() {
   echo "     pct exec ${CT_ID} -- systemctl restart ${SERVICE_NAME}"
   echo "  4. DATA_KEY aus /opt/openverein/.env sichern (getrennt von Backups – ohne ihn"
   echo "     sind Bankdaten in Backups nicht lesbar!)"
+  echo "  5. PWA: Manifest + Icons gehen im LAN; Service Worker/Offline/Install-Prompt nur über HTTPS"
+  echo "     (README: Produktiv nutzen – Schritt für Schritt)."
   echo ""
   echo -e "  ${CY}Nützliche Befehle (exakt kopierbar):${CL}"
-  echo "  Status:    ${ONE_LINER} --status"
-  echo "  Update:    ${ONE_LINER} --update"
-  echo "  Deinstall: ${ONE_LINER} --uninstall"
+  echo "  Status:    ${ONE_LINER} -- --status"
+  echo "  Update:    ${ONE_LINER} -- --update"
+  echo "  Deinstall: ${ONE_LINER} -- --uninstall"
   echo "  Logs:      pct exec ${CT_ID} -- journalctl -u ${SERVICE_NAME} -f"
   echo "  Env:       pct exec ${CT_ID} -- cat /opt/openverein/.env"
 }
@@ -1193,9 +1504,16 @@ do_install() {
       EXISTING_CT_ID="$existing"
       if [[ -z "$CT_ID" ]]; then CT_ID="$existing"; fi
     else
+      if (( NON_INTERACTIVE == 0 )) && [[ "$ASSUME_YES" != "true" ]] && [[ -t 0 ]]; then
+        if ask_yes_no "Container ${existing} (${CT_HOSTNAME}) existiert bereits – Update von ${APP_NAME} durchführen?" "j"; then
+          CT_ID="$existing"
+          do_update
+          return 0
+        fi
+      fi
       die "Container ${existing} mit Hostname '${CT_HOSTNAME}' existiert bereits.
-  Update:         ${ONE_LINER} --update
-  Neu aufsetzen:  ${ONE_LINER} --force"
+  Update:         ${ONE_LINER} -- --update
+  Neu aufsetzen:  ${ONE_LINER} -- --force"
     fi
   fi
 
@@ -1228,6 +1546,7 @@ do_install() {
   select_template
   create_container
   wait_for_ct_ip "$CT_ID"
+  set_ct_password
   verify_ct_dns "$CT_ID"
   run_inner_setup "$CT_ID"
   verify_installation "$CT_ID"
@@ -1292,7 +1611,7 @@ do_uninstall() {
     local answer=""
     if ! read -r -t 60 -p "Wirklich löschen? (ja/NEIN): " answer; then
       die "Keine Bestätigung erhalten (nicht-interaktiv?) – nichts gelöscht.
-  Erzwingen: ${ONE_LINER} --uninstall --yes"
+  Erzwingen: ${ONE_LINER} -- --uninstall --yes"
     fi
     if [[ "${answer,,}" != "ja" && "${answer,,}" != "j" ]]; then
       info "Abgebrochen – nichts gelöscht."
@@ -1386,6 +1705,7 @@ do_status() {
 
 # ── Main ────────────────────────────────────────────────────────────────────
 parse_args "$@"
+setup_logging
 
 if [[ "$UPDATE" == "true" && "$UNINSTALL" == "true" ]]; then
   die "--update und --uninstall können nicht kombiniert werden."
