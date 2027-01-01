@@ -709,6 +709,8 @@ assert_fcontains "$INNER" 'icons/icon-maskable-512.png'
 assert_fcontains "$INNER" 'icons/apple-touch-icon-180.png'
 assert_fcontains "$INNER" "openverein-enhance"
 assert_fcontains "$INNER" "navigator.onLine"
+assert_fcontains "$INNER" 'ansicht=liste'
+assert_fcontains "$INNER" "preferTermineList"
 assert_fcontains "$INNER" "PUBLIC_URL_EXPLICIT"
 assert_fcontains "$INNER" "app.new"
 assert_fcontains "$INNER" "app.old"
@@ -1123,8 +1125,12 @@ assert h.lstrip().startswith("<!doctype")
 i = h.find('<style id="openverein-mobile-fix"'); j = h.find("</head>")
 assert 0 <= i < j, "style nicht vor </head>"
 assert h.count("openverein-mobile-fix") == 1 and h.count("openverein-enhance") == 1, "nicht idempotent"
-for needle in ['rel="manifest"', 'apple-touch-icon', 'viewport', 'manifest.webmanifest']:
+for needle in ['rel="manifest"', 'apple-touch-icon', 'viewport', 'manifest.webmanifest', 'ansicht=liste', 'preferTermineList', 'openverein-enhance']:
     assert needle in h, f"fehlt in HTML: {needle}"
+import re as _re
+mjs = _re.search(r'<script id="openverein-enhance">(.*?)</script>', h, _re.S)
+assert mjs, "enhance-Script fehlt"
+(w / "enhance-check.js").write_text(mjs.group(1))
 m = json.loads((w / "manifest.webmanifest").read_text())
 assert m["display"] == "standalone" and m["name"] and m["short_name"] and m["theme_color"] == "#12355b"
 assert len(m["icons"]) == 3 and any(ic.get("purpose") == "maskable" for ic in m["icons"])
@@ -1143,6 +1149,7 @@ PY
 done
 if command -v node >/dev/null 2>&1; then
   if node --check "$CASE_DIR/web-multiline/sw.js" 2>"$CASE_DIR/sw-node.err"; then pass "sw.js Syntax (node --check)"; else fail "sw.js Syntaxfehler" "$(head -3 "$CASE_DIR/sw-node.err")"; fi
+  if node --check "$CASE_DIR/web-multiline/enhance-check.js" 2>"$CASE_DIR/enh-node.err"; then pass "enhance-Inline-Script Syntax (node --check)"; else fail "enhance-Script Syntaxfehler" "$(head -3 "$CASE_DIR/enh-node.err")"; fi
 fi
 
 # ══════════════════════════ O. Kombinationen / Randfälle ════════════════════

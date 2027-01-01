@@ -302,6 +302,16 @@ def screenshot(page, name, width=1440, height=1000, full_page=True):
     page.screenshot(path=str(Path(SHOTS) / f"{name}.png"), full_page=full_page)
 
 
+def goto_ready(page, url, wait_ms=900, timeout=30000):
+    """Navigiert robust: domcontentloaded + begrenztes Warten auf networkidle (SSE/Pollling blockiert sonst)."""
+    page.goto(url, wait_until="domcontentloaded", timeout=timeout)
+    try:
+        page.wait_for_load_state("networkidle", timeout=8000)
+    except Exception:  # noqa: BLE001
+        pass
+    page.wait_for_timeout(wait_ms)
+
+
 def check_state(page, name, errors, widths=None, heights=None, is_mobile=True):
     for width in (widths or WIDTHS):
         height = (heights or {}).get(width, 844)
@@ -370,8 +380,7 @@ def check_modal(page, name, errors, width=390, height=844):
     """Öffnet das Sheet 'Mitglied anlegen' und prüft Viewport-Passung + Schließen."""
     page.set_viewport_size({"width": width, "height": height})
     try:
-        page.goto(BASE + MODAL_ROUTE, wait_until="networkidle", timeout=30000)
-        page.wait_for_timeout(700)
+        goto_ready(page, BASE + MODAL_ROUTE, wait_ms=700)
         btn = page.get_by_role("button", name="Mitglied anlegen").first
         if btn.count() == 0:
             errors.append(f"modal@{width}: Button 'Mitglied anlegen' fehlt")
@@ -515,8 +524,7 @@ def check_offline(browser, url, errors):
     page_errors: list[str] = []
     page.on("pageerror", lambda exc: page_errors.append(str(exc)))
     try:
-        page.goto(url + "/", wait_until="networkidle", timeout=30000)
-        page.wait_for_timeout(600)
+        goto_ready(page, url + "/", wait_ms=600)
         ready = page.evaluate(
             """async () => {
               if (!("serviceWorker" in navigator)) return { ok: false, reason: "kein serviceWorker" };
@@ -581,8 +589,7 @@ def check_offline(browser, url, errors):
         else:
             print(f"    Offline-Deep-Link /mitglieder: Banner + {len(deep_text)} Zeichen")
         ctx.set_offline(False)
-        page.goto(url + "/", wait_until="networkidle", timeout=30000)
-        page.wait_for_timeout(700)
+        goto_ready(page, url + "/", wait_ms=700)
         if page.locator("#ov-offline-banner").count() > 0:
             problems.append("Offline-Banner bleibt nach Wiederherstellung sichtbar")
         if page_errors:
@@ -620,8 +627,7 @@ def main() -> int:
                 page = ctx.new_page()
                 console_errors: list[str] = []
                 page.on("pageerror", lambda exc: console_errors.append(str(exc)))
-                page.goto(BASE + route, wait_until="networkidle", timeout=30000)
-                page.wait_for_timeout(600)
+                goto_ready(page, BASE + route, wait_ms=600)
                 if width == 390:
                     check_state(page, name, errors)
                     if console_errors:
@@ -634,8 +640,7 @@ def main() -> int:
             dpage = dctx.new_page()
             dconsole: list[str] = []
             dpage.on("pageerror", lambda exc: dconsole.append(str(exc)))
-            dpage.goto(BASE + route, wait_until="networkidle", timeout=30000)
-            dpage.wait_for_timeout(500)
+            goto_ready(dpage, BASE + route, wait_ms=500)
             check_state(dpage, name, errors, widths=[w for w, _ in DESKTOP_SIZES], heights=dict(DESKTOP_SIZES), is_mobile=False)
             if dconsole:
                 errors.append(f"{name}: JS-Fehler (Desktop): {dconsole[:3]}")
@@ -655,7 +660,7 @@ def main() -> int:
             page = ctx.new_page()
             console_errors = []
             page.on("pageerror", lambda exc: console_errors.append(str(exc)))
-            page.goto(BASE + "/anmelden", wait_until="networkidle", timeout=30000)
+            goto_ready(page, BASE + "/anmelden", wait_ms=500)
             page.fill("input[name='email']", OV_EMAIL)
             page.fill("input[name='password']", OV_PASSWORD)
             page.get_by_role("button", name="Anmelden", exact=True).click()
@@ -664,12 +669,14 @@ def main() -> int:
             except Exception as exc:  # noqa: BLE001
                 errors.append(f"Login fehlgeschlagen: {exc}")
                 print(f"[FAIL] Login fehlgeschlagen: {exc}")
-            page.wait_for_load_state("networkidle")
+            try:
+                page.wait_for_load_state("networkidle", timeout=8000)
+            except Exception:  # noqa: BLE001
+                pass
             page.wait_for_timeout(800)
             for route in AUTH_ROUTES:
                 name = "auth-root" if route == "/" else "auth-" + route.strip("/").replace("/", "_")
-                page.goto(BASE + route, wait_until="networkidle", timeout=30000)
-                page.wait_for_timeout(800)
+                goto_ready(page, BASE + route, wait_ms=700)
                 h1 = page.locator("h1").first
                 print(f"    {route}: h1={h1.inner_text() if h1.count() else '(keines)'}")
                 check_state(page, name, errors)
@@ -696,8 +703,7 @@ def main() -> int:
             dpage.on("pageerror", lambda exc: dconsole.append(str(exc)))
             for route in AUTH_ROUTES:
                 name = "auth-root" if route == "/" else "auth-" + route.strip("/").replace("/", "_")
-                dpage.goto(BASE + route, wait_until="networkidle", timeout=30000)
-                dpage.wait_for_timeout(800)
+                goto_ready(dpage, BASE + route, wait_ms=700)
                 check_state(dpage, name, errors, widths=[w for w, _ in DESKTOP_SIZES], heights=dict(DESKTOP_SIZES), is_mobile=False)
                 if route == AUTH_ROUTES[0]:
                     check_focus(dpage, name, errors)
@@ -713,8 +719,7 @@ def main() -> int:
         # 3) PWA-Bausteine (Manifest/Icons/Meta/SW)
         pctx = browser.new_context(viewport={"width": 390, "height": 844}, is_mobile=True, has_touch=True, device_scale_factor=3)
         ppage = pctx.new_page()
-        ppage.goto(BASE + "/", wait_until="networkidle", timeout=30000)
-        ppage.wait_for_timeout(400)
+        goto_ready(ppage, BASE + "/", wait_ms=400)
         check_pwa(ppage, errors)
         pctx.close()
 

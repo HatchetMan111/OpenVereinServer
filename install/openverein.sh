@@ -33,7 +33,7 @@ set -Eeuo pipefail
 export LC_ALL=C  # stabile Zahlen-/Sortierausgabe (awk, sort -V) unabhängig vom Host-Locale
 
 # ── Defaults / Metadaten ────────────────────────────────────────────────────
-INSTALLER_VERSION="1.1.0"
+INSTALLER_VERSION="1.1.1"
 APP_NAME="OpenVerein"
 APP_SLUG="openverein"
 SERVICE_NAME="openverein"
@@ -979,6 +979,27 @@ SWEOF
   window.addEventListener("offline", banner);
   window.addEventListener("online", hide);
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", sync); else sync();
+  // Termine auf schmalen Touch-Geraeten standardmaessig als lesbare Liste (Monatsbalken sind nur 4 px hoch).
+  try {
+    if (window.matchMedia && window.matchMedia("(max-width: 760px)").matches && location.pathname.replace(/\/+$/, "") === "/termine" && !new URLSearchParams(location.search).has("ansicht") && window.history && history.replaceState) {
+      history.replaceState(history.state, "", "/termine?ansicht=liste");
+    }
+  } catch (e) {}
+  function preferTermineList() {
+    try {
+      if (!window.matchMedia || !window.matchMedia("(max-width: 760px)").matches) return;
+      if (location.pathname.replace(/\/+$/, "") !== "/termine") return;
+      if (new URLSearchParams(location.search).has("ansicht")) return;
+      var btns = document.querySelectorAll(".segmented button");
+      for (var i = 0; i < btns.length; i++) {
+        if ((btns[i].textContent || "").trim() === "Liste") {
+          if (btns[i].getAttribute("aria-pressed") !== "true") btns[i].click();
+          return;
+        }
+      }
+    } catch (e) {}
+  }
+  window.setInterval(preferTermineList, 500);
   if ("serviceWorker" in navigator) {
     window.addEventListener("load", function () { navigator.serviceWorker.register("/sw.js").catch(function () {}); });
   }
