@@ -1123,9 +1123,9 @@ for f in package.json package-lock.json vite.config.ts src/server/index.ts migra
   [[ -e "/tmp/openverein-src/$f" ]] || die "Unerwartete Repo-Struktur: ${f} fehlt im Tarball."
 done
 
-echo ">>> Build in ${NEW_CODE} vorbereiten (laufender Dienst bleibt bis zum Swap erreichbar) ..."
 NEW_CODE="${APP_DIR}/app.new"
 OLD_CODE="${APP_DIR}/app.old"
+echo ">>> Build in ${NEW_CODE} vorbereiten (laufender Dienst bleibt bis zum Swap erreichbar) ..."
 rm -rf "$NEW_CODE"
 mkdir -p "$NEW_CODE"
 cp -a /tmp/openverein-src/. "$NEW_CODE/"
